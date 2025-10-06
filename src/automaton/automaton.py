@@ -86,10 +86,40 @@ def process_video(client, video_data):
     current_title = video_data.get('name', '')
     
     # --- 1. Determine Correct Date and Title ---
-    # FIX: Use created_time for accurate event date/time, not modified_time.
-    upload_time_utc = datetime.fromisoformat(video_data['created_time'].replace('Z', '+00:00'))
     local_tz = pytz.timezone(TIMEZONE)
-    upload_time_local = upload_time_utc.astimezone(local_tz)
+    
+    # FIX: This new logic determines the true event time, correctly handling recurring events
+    # without needing the date to be present in the video title.
+    created_time_local = datetime.fromisoformat(video_data['created_time'].replace('Z', '+00:00')).astimezone(local_tz)
+    modified_time_local = datetime.fromisoformat(video_data['modified_time'].replace('Z', '+00:00')).astimezone(local_tz)
+
+    # By default, for non-recurring events, created_time is accurate.
+    upload_time_local = created_time_local
+
+    # A recurring event's created_time date will be much older than its modified_time date.
+    # We check if the difference is more than a day (86400 seconds) to detect this.
+    if (modified_time_local - created_time_local).total_seconds() > 86400:
+        print("  - Stale 'created_time' detected (likely a recurring event). Reconstructing true event time.")
+        
+        # Reconstruct by taking the reliable date from modified_time and time from created_time.
+        reconstructed_time = modified_time_local.replace(
+            hour=created_time_local.hour,
+            minute=created_time_local.minute,
+            second=created_time_local.second,
+            microsecond=created_time_local.microsecond
+        )
+
+        # Handle edge case where a service (e.g., Saturday 5:30 PM) finishes after midnight.
+        # If the reconstructed start time is significantly later in the day than the finish time,
+        # it means the event started on the previous calendar day.
+        if (reconstructed_time - modified_time_local).total_seconds() > (6 * 3600): # 6-hour heuristic
+            print("  - Midnight-crossing event detected. Adjusting date one day back.")
+            upload_time_local = reconstructed_time - timedelta(days=1)
+        else:
+            upload_time_local = reconstructed_time
+    else:
+        print("  - 'created_time' appears current. Using it directly.")
+
     correct_date_str = upload_time_local.strftime('%Y-%m-%d')
     
     # Strip any old date from the title to get the base for keyword matching
