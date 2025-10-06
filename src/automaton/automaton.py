@@ -113,10 +113,13 @@ def process_video(client, video_data):
             final_title_suffix = "Worship Service - Traditional 5:30 PM"
         # Sunday Services
         elif day_of_week == 6:
-            # --- REVISED LOGIC: Use explicit time windows for Sunday services ---
-            if 8 <= hour < 10: # 9:30 AM Service (window from 8am to 10am)
+            # --- REVISED LOGIC: Use a cutoff time to distinguish services. ---
+            # Any service that starts before 10:30 AM is considered the 9:30 service.
+            cutoff_time = upload_time_local.replace(hour=10, minute=30, second=0, microsecond=0)
+            
+            if upload_time_local < cutoff_time:
                 final_title_suffix = f"Worship Service - {service_type} 9:30 AM"
-            elif 10 <= hour < 13: # 11:00 AM Service (window from 10am to 1pm)
+            else:
                 final_title_suffix = f"Worship Service - {service_type} 11:00 AM"
         # Weekday "Worship" title -> likely a Memorial/Wedding
         else:
