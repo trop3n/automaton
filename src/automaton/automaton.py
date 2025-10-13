@@ -85,86 +85,69 @@ def process_video(client, video_data):
     stats = {'title_updated': False, 'moved': False}
     current_title = video_data.get('name', '')
     
-    # --- 1. Determine Correct Date and Title ---
+    # --- 1. Determine Correct Date and Title based on Finish Time ---
     local_tz = pytz.timezone(TIMEZONE)
-    
-    # FIX: This new logic determines the true event time, correctly handling recurring events
-    # without needing the date to be present in the video title.
-    created_time_local = datetime.fromisoformat(video_data['created_time'].replace('Z', '+00:00')).astimezone(local_tz)
     modified_time_local = datetime.fromisoformat(video_data['modified_time'].replace('Z', '+00:00')).astimezone(local_tz)
-
-    # By default, for non-recurring events, created_time is accurate.
-    upload_time_local = created_time_local
-
-    # A recurring event's created_time date will be much older than its modified_time date.
-    # We check if the difference is more than a day (86400 seconds) to detect this.
-    if (modified_time_local - created_time_local).total_seconds() > 86400:
-        print("  - Stale 'created_time' detected (likely a recurring event). Reconstructing true event time.")
-        
-        # Reconstruct by taking the reliable date from modified_time and time from created_time.
-        reconstructed_time = modified_time_local.replace(
-            hour=created_time_local.hour,
-            minute=created_time_local.minute,
-            second=created_time_local.second,
-            microsecond=created_time_local.microsecond
-        )
-
-        # Handle edge case where a service (e.g., Saturday 5:30 PM) finishes after midnight.
-        # If the reconstructed start time is significantly later in the day than the finish time,
-        # it means the event started on the previous calendar day.
-        if (reconstructed_time - modified_time_local).total_seconds() > (6 * 3600): # 6-hour heuristic
-            print("  - Midnight-crossing event detected. Adjusting date one day back.")
-            upload_time_local = reconstructed_time - timedelta(days=1)
-        else:
-            upload_time_local = reconstructed_time
-    else:
-        print("  - 'created_time' appears current. Using it directly.")
-
-    correct_date_str = upload_time_local.strftime('%Y-%m-%d')
     
-    # Strip any old date from the title to get the base for keyword matching
+    # This logic now deduces the event time based on when the video FINISHED processing.
+    # This is far more reliable for recurring events than using the stale 'created_time'.
+    print(f"  - Using finish time '{modified_time_local.strftime('%Y-%m-%d %I:%M %p')}' for logic.")
+
     original_title_for_categorization = re.sub(r'^\d{4}-\d{2}-\d{2} - ', '', current_title)
     video_title_lower = original_title_for_categorization.lower()
     
     category_folder_name = None
     final_title_suffix = None
+    event_date = modified_time_local.date() # Default to the day it finished processing
 
     # --- 2. Categorization Logic ---
-    day_of_week = upload_time_local.weekday() # Monday is 0, Sunday is 6
-    hour = upload_time_local.hour
+    modified_day_of_week = modified_time_local.weekday() # Monday is 0, Sunday is 6
+    modified_hour = modified_time_local.hour
         
-    # Check for Worship Service first to apply specific time-based naming
+    # Check for Worship Service first, as it has the most complex time-based rules.
     if 'worship' in video_title_lower or 'contemporary' in video_title_lower or 'traditional' in video_title_lower:
         category_folder_name = "Worship Services"
         service_type = "Contemporary" if 'contemporary' in video_title_lower else "Traditional"
 
-        # Saturday Service
-        if day_of_week == 5 and 17 <= hour < 20: # 5pm-8pm window for 5:30 service
+        # Rule for Saturday services that finish processing on Saturday night.
+        if modified_day_of_week == 5 and modified_hour >= 18: # Finished after 6 PM on Saturday
+            event_date = modified_time_local.date()
             final_title_suffix = "Worship Service - Traditional 5:30 PM"
-        # Sunday Services
-        elif day_of_week == 6:
-            # --- REVISED LOGIC: Use a cutoff time to distinguish services. ---
-            # Any service that starts before 10:30 AM is considered the 9:30 service.
-            cutoff_time = upload_time_local.replace(hour=10, minute=30, second=0, microsecond=0)
-            
-            if upload_time_local < cutoff_time:
+        
+        # Rule for Sunday services (and Saturday services that finish after midnight).
+        elif modified_day_of_week == 6: # Finished on a Sunday
+            # Finished between Midnight and 8 AM Sunday -> Must be the Saturday service.
+            if 0 <= modified_hour < 8:
+                print("  - Midnight-crossing event detected. This is the Saturday 5:30 PM service.")
+                event_date = modified_time_local.date() - timedelta(days=1)
+                final_title_suffix = "Worship Service - Traditional 5:30 PM"
+            # Finished between 8 AM and 12 PM (Noon) Sunday -> Must be the 9:30 AM service.
+            elif 8 <= modified_hour < 12:
+                event_date = modified_time_local.date()
                 final_title_suffix = f"Worship Service - {service_type} 9:30 AM"
-            else:
+            # Finished after 12 PM (Noon) Sunday -> Must be the 11:00 AM service.
+            elif modified_hour >= 12:
+                event_date = modified_time_local.date()
                 final_title_suffix = f"Worship Service - {service_type} 11:00 AM"
+
         # Weekday "Worship" title -> likely a Memorial/Wedding
         else:
-            print("  - 'Worship' title found on a weekday. Overriding to 'Weddings and Memorials'.")
+            print("  - 'Worship' title found on a non-service day. Categorizing as 'Weddings and Memorials'.")
             category_folder_name = "Weddings and Memorials"
             final_title_suffix = "Memorial or Wedding Service"
     
-    # FIX: Check for "root class" and now handle Mondays as well.
-    elif ('capture - piro hall' in video_title_lower or 'the root class' in video_title_lower) and day_of_week in [0, 6]: # Monday (0) or Sunday (6)
-        category_folder_name = "The Root Class"
-        if day_of_week == 6:  # Sunday
-            final_title_suffix = "0930 - The Root Class"
-        else:  # Monday
-            final_title_suffix = "The Root Class"
-    
+    # Check for Root Class on Monday or Sunday
+    elif ('capture - piro hall' in video_title_lower or 'the root class' in video_title_lower):
+        # We can trust the created_time for these as they are less prone to the recurring event issue
+        created_time_local = datetime.fromisoformat(video_data['created_time'].replace('Z', '+00:00')).astimezone(local_tz)
+        day_of_week = created_time_local.weekday()
+        if day_of_week in [0, 6]: # Monday (0) or Sunday (6)
+            category_folder_name = "The Root Class"
+            if day_of_week == 6:  # Sunday
+                final_title_suffix = "0930 - The Root Class"
+            else:  # Monday
+                final_title_suffix = "The Root Class"
+
     # Check other categories if not a worship service
     elif 'memorial' in video_title_lower or 'wedding' in video_title_lower:
         category_folder_name = "Weddings and Memorials"
@@ -175,6 +158,7 @@ def process_video(client, video_data):
 
     # --- 3. Rename and Move ---
     if category_folder_name and final_title_suffix:
+        correct_date_str = event_date.strftime('%Y-%m-%d')
         new_title = f"{correct_date_str} - {final_title_suffix}"
 
         # Rename if the current title is not exactly correct
