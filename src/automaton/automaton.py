@@ -20,6 +20,43 @@ TIMEZONE = "America/Chicago"
 # Time window to check for recent videos (in hours)
 LOOKBACK_HOURS = 48
 
+# --- Classification Time Windows Configuration ---
+# These windows are based on when videos finish processing (modified_time)
+# Format: (start_hour, start_minute, end_hour, end_minute)
+
+SATURDAY_SERVICE_WINDOW = {
+    "Traditional 5:30 PM": {
+        "start": (18, 15),  # 6:15 PM
+        "end": (21, 0),     # 9:00 PM
+        "service_date": 0,  # Same day (Saturday)
+    }
+}
+
+SUNDAY_SERVICE_WINDOWS = {
+    "9:30 AM": {
+        "start": (10, 15),  # 10:15 AM
+        "end": (11, 0),     # 11:00 AM
+        "service_date": 0,  # Same day (Sunday)
+    },
+    "11:00 AM": {
+        "start": (11, 45),  # 11:45 AM
+        "end": (13, 30),    # 1:30 PM
+        "service_date": 0,  # Same day (Sunday)
+    }
+}
+
+# The Root Class time windows
+ROOT_CLASS_WINDOWS = {
+    "Monday": {
+        "start": (19, 0),   # 7:00 PM
+        "end": (21, 0),     # 9:00 PM
+    },
+    "Sunday": {
+        "start": (10, 15),  # 10:15 AM
+        "end": (11, 0),     # 11:00 AM
+    }
+}
+
 # --- Folder Configuration ---
 # List of folder IDs to EXCLUDE from processing. This rule is absolute.
 EXCLUDED_FOLDER_IDS = ["11103430", "182762", "8219992"]
@@ -37,6 +74,63 @@ def get_vimeo_client(token, key, secret):
     """Initializes and returns the Vimeo client using token, key, and secret."""
     client = VimeoClient(token=token, key=key, secret=secret)
     return client
+
+
+def is_time_in_window(dt, start_tuple, end_tuple):
+    """
+    Check if a datetime falls within a time window.
+
+    Args:
+        dt: datetime object to check
+        start_tuple: (hour, minute) for window start
+        end_tuple: (hour, minute) for window end
+
+    Returns:
+        bool: True if time falls within window
+    """
+    start_hour, start_minute = start_tuple
+    end_hour, end_minute = end_tuple
+
+    time_minutes = dt.hour * 60 + dt.minute
+    start_minutes = start_hour * 60 + start_minute
+    end_minutes = end_hour * 60 + end_minute
+
+    return start_minutes <= time_minutes <= end_minutes
+
+
+def get_best_timestamp(video_data, local_tz):
+    """
+    Get the most reliable timestamp from video data for classification.
+    Tries multiple fields in order of reliability:
+    1. release_time (if available)
+    2. modified_time (most reliable for processed videos)
+    3. created_time (fallback)
+
+    Returns:
+        tuple: (datetime in local timezone, source field name)
+    """
+    # Try release_time first
+    if video_data.get("release_time"):
+        try:
+            dt = datetime.fromisoformat(
+                video_data["release_time"].replace("Z", "+00:00")
+            ).astimezone(local_tz)
+            return (dt, "release_time")
+        except:
+            pass
+
+    # Use modified_time (most reliable for our use case)
+    if video_data.get("modified_time"):
+        dt = datetime.fromisoformat(
+            video_data["modified_time"].replace("Z", "+00:00")
+        ).astimezone(local_tz)
+        return (dt, "modified_time")
+
+    # Fallback to created_time
+    dt = datetime.fromisoformat(
+        video_data["created_time"].replace("Z", "+00:00")
+    ).astimezone(local_tz)
+    return (dt, "created_time")
 
 
 def get_recent_videos(client, lookback_hours):
@@ -57,7 +151,7 @@ def get_recent_videos(client, lookback_hours):
                 "per_page": 100,
                 "sort": "modified_time",
                 "direction": "desc",
-                "fields": "uri,name,created_time,modified_time,parent_folder,is_playable",
+                "fields": "uri,name,created_time,modified_time,release_time,duration,parent_folder,is_playable,live",
             },
         )
         response.raise_for_status()
@@ -88,90 +182,124 @@ def get_recent_videos(client, lookback_hours):
 def process_video(client, video_data):
     """
     Determines the correct title and category, then renames and moves the video if necessary.
+    Uses time-window based classification on modified_time for accuracy.
     Returns a dictionary with the results of the operations.
     """
     stats = {"title_updated": False, "moved": False}
     current_title = video_data.get("name", "")
     local_tz = pytz.timezone(TIMEZONE)
 
-    # --- 1. Reconstruct the True Event Time ---
-    # This is the most robust way to handle recurring events with a stale 'created_time'.
-    created_time_local = datetime.fromisoformat(
-        video_data["created_time"].replace("Z", "+00:00")
-    ).astimezone(local_tz)
-    modified_time_local = datetime.fromisoformat(
-        video_data["modified_time"].replace("Z", "+00:00")
-    ).astimezone(local_tz)
+    # --- 1. Get Best Timestamp for Classification ---
+    reference_time, time_source = get_best_timestamp(video_data, local_tz)
+    print(f"  - Using {time_source} for classification: {reference_time.strftime('%Y-%m-%d %I:%M %p')}")
 
-    # Default to the created_time for new, non-recurring events.
-    event_time_local = created_time_local
+    # Extract duration if available
+    duration_seconds = video_data.get("duration", 0)
+    duration_minutes = duration_seconds / 60 if duration_seconds else 0
+    if duration_minutes > 0:
+        print(f"  - Video duration: {duration_minutes:.1f} minutes")
 
-    # A recurring event's created_time will be much older than its modified_time.
-    # We detect this by checking if they are more than a day apart.
-    if (modified_time_local - created_time_local).total_seconds() > 86400:
-        print(
-            "  - Stale 'created_time' detected (recurring event). Reconstructing true event time."
-        )
-
-        # Reconstruct by taking the reliable DATE from modified_time and the TIME from created_time.
-        reconstructed_time = modified_time_local.replace(
-            hour=created_time_local.hour,
-            minute=created_time_local.minute,
-            second=created_time_local.second,
-            microsecond=created_time_local.microsecond,
-        )
-
-        # Handle the midnight-crossing edge case for Saturday night services.
-        # If the reconstructed start time is much later in the day than the finish time, it means the event started on the previous calendar day.
-        if (reconstructed_time - modified_time_local).total_seconds() > (
-            6 * 3600
-        ):  # 6-hour difference heuristic
-            print("  - Midnight-crossing event detected. Adjusting date one day back.")
-            event_time_local = reconstructed_time - timedelta(days=1)
-        else:
-            event_time_local = reconstructed_time
-    else:
-        print("  - 'created_time' appears current. Using it as the event time.")
-
-    print(f"  - Deduced event time: {event_time_local.strftime('%Y-%m-%d %I:%M %p')}")
-    correct_date_str = event_time_local.strftime("%Y-%m-%d")
-
-    # --- 2. Categorization Logic (now using the reliable event_time_local) ---
+    # --- 2. Prepare Title for Categorization ---
     original_title_for_categorization = re.sub(
         r"^\d{4}-\d{2}-\d{2} - ", "", current_title
     )
     video_title_lower = original_title_for_categorization.lower()
 
+    # --- 3. Determine Service Date ---
+    # For most services, the service date is the same as the reference time date
+    service_date = reference_time.date()
+    day_of_week = reference_time.weekday()  # Monday is 0, Sunday is 6
+
+    # Special case: Saturday services that finish after midnight
+    # If we detect a Sunday early morning timestamp (before 6 AM) with worship keywords,
+    # it might be a Saturday service that went past midnight
+    if day_of_week == 6 and reference_time.hour < 6:  # Sunday before 6 AM
+        if "worship" in video_title_lower or "traditional" in video_title_lower:
+            print("  - Early Sunday morning timestamp detected - checking if this is a late Saturday service")
+            # Adjust to previous day (Saturday) for classification
+            adjusted_time = reference_time - timedelta(days=1)
+            day_of_week = adjusted_time.weekday()
+            service_date = adjusted_time.date()
+            reference_time = adjusted_time
+            print(f"  - Adjusted to Saturday for classification purposes")
+
+    # --- 4. Display Classification Context ---
+    print(f"  - Day of week: {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][day_of_week]}")
+    print(f"  - Service date: {service_date.strftime('%Y-%m-%d')}")
+    print(f"  - Title keywords: {video_title_lower[:50]}...")
+
     category_folder_name = None
     final_title_suffix = None
 
-    day_of_week = event_time_local.weekday()  # Monday is 0, Sunday is 6
-    hour = event_time_local.hour
+    # --- 5. Classification Logic Using Time Windows ---
 
-    # Check for Worship Service first, using the reliable, reconstructed event time.
+    # Check for The Root Class first (more specific)
     if (
+        "capture - piro hall" in video_title_lower
+        or "the root class" in video_title_lower
+        or "root" in video_title_lower
+    ):
+        print("  - Detected 'Root Class' keywords in title")
+
+        # Monday Root Class
+        if day_of_week == 0:  # Monday
+            window = ROOT_CLASS_WINDOWS["Monday"]
+            if is_time_in_window(reference_time, window["start"], window["end"]):
+                category_folder_name = "The Root Class"
+                final_title_suffix = "The Root Class"
+                print(f"    → Classified as Monday Root Class")
+            else:
+                print(f"    → Outside Monday Root Class window")
+
+        # Sunday Root Class (overlaps with 9:30 worship, so needs title check)
+        elif day_of_week == 6:  # Sunday
+            window = ROOT_CLASS_WINDOWS["Sunday"]
+            if is_time_in_window(reference_time, window["start"], window["end"]):
+                category_folder_name = "The Root Class"
+                final_title_suffix = "0930 - The Root Class"
+                print(f"    → Classified as Sunday Root Class (9:30 AM)")
+            else:
+                print(f"    → Outside Sunday Root Class window")
+
+    # Check for Worship Services
+    elif (
         "worship" in video_title_lower
         or "contemporary" in video_title_lower
         or "traditional" in video_title_lower
     ):
-        category_folder_name = "Worship Services"
+        print("  - Detected 'Worship Service' keywords in title")
         service_type = (
             "Contemporary" if "contemporary" in video_title_lower else "Traditional"
         )
+        print(f"    → Service type: {service_type}")
 
-        # Saturday Service Rule (based on actual start day and time)
-        if day_of_week == 5 and 17 <= hour < 20:  # Started between 5 PM and 8 PM
-            final_title_suffix = "Worship Service - Traditional 5:30 PM"
+        # Saturday Service
+        if day_of_week == 5:  # Saturday
+            for service_name, window in SATURDAY_SERVICE_WINDOW.items():
+                if is_time_in_window(reference_time, window["start"], window["end"]):
+                    category_folder_name = "Worship Services"
+                    final_title_suffix = f"Worship Service - {service_name}"
+                    print(f"    → Classified as Saturday {service_name}")
+                    break
 
-        # Sunday Service Rules (based on actual start day and time)
-        elif day_of_week == 6:
-            # Use a simple cutoff. If it starts before 10:30 AM, it's the 9:30 service.
-            if hour < 10 or (hour == 10 and event_time_local.minute < 30):
-                final_title_suffix = f"Worship Service - {service_type} 9:30 AM"
-            else:
-                final_title_suffix = f"Worship Service - {service_type} 11:00 AM"
+        # Sunday Services
+        elif day_of_week == 6:  # Sunday
+            # Check each Sunday service window
+            for service_time, window in SUNDAY_SERVICE_WINDOWS.items():
+                if is_time_in_window(reference_time, window["start"], window["end"]):
+                    category_folder_name = "Worship Services"
+                    final_title_suffix = f"Worship Service - {service_type} {service_time}"
+                    print(f"    → Classified as Sunday {service_type} {service_time}")
+                    break
 
-        # Fallback for "Worship" titles that appear on other weekdays
+            # If no window matched, use fallback logic
+            if not category_folder_name:
+                print(f"    → No Sunday window matched for time {reference_time.strftime('%I:%M %p')}")
+                print(f"    → Applying fallback: treating as wedding/memorial")
+                category_folder_name = "Weddings and Memorials"
+                final_title_suffix = "Memorial or Wedding Service"
+
+        # Worship service on a non-service day (probably a wedding/memorial)
         else:
             print(
                 "  - 'Worship' title found on a non-service day. Categorizing as 'Weddings and Memorials'."
@@ -179,31 +307,29 @@ def process_video(client, video_data):
             category_folder_name = "Weddings and Memorials"
             final_title_suffix = "Memorial or Wedding Service"
 
-    # Check for Root Class on Monday or Sunday
-    elif (
-        "capture - piro hall" in video_title_lower
-        or "the root class" in video_title_lower
-    ):
-        if day_of_week in [0, 6]:  # Monday (0) or Sunday (6)
-            category_folder_name = "The Root Class"
-            if day_of_week == 6:  # Sunday
-                final_title_suffix = "0930 - The Root Class"
-            else:  # Monday
-                final_title_suffix = "The Root Class"
-
-    # Check other categories if not a worship service
+    # Check for explicit Memorial/Wedding keywords
     elif "memorial" in video_title_lower or "wedding" in video_title_lower:
+        print("  - Detected 'Memorial' or 'Wedding' keywords")
         category_folder_name = "Weddings and Memorials"
         final_title_suffix = "Memorial or Wedding Service"
-    elif "scott" in video_title_lower or "class" in video_title_lower:
+
+    # Check for Scott's Classes
+    elif "scott" in video_title_lower or (
+        "class" in video_title_lower and "root" not in video_title_lower
+    ):
+        print("  - Detected 'Scott's Class' keywords")
         category_folder_name = "Scott's Classes"
         final_title_suffix = (
             original_title_for_categorization  # Use the original title for classes
         )
 
-    # --- 3. Rename and Move ---
+    # --- 6. Rename and Move ---
     if category_folder_name and final_title_suffix:
+        # Determine the correct service date for the title
+        correct_date_str = service_date.strftime("%Y-%m-%d")
         new_title = f"{correct_date_str} - {final_title_suffix}"
+
+        print(f"  - Proposed title: '{new_title}'")
 
         # Rename if the current title is not exactly correct
         if current_title != new_title:
