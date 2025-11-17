@@ -1,5 +1,6 @@
 import os
 import re
+import json
 from datetime import datetime, timedelta
 import pytz
 from dotenv import load_dotenv
@@ -20,30 +21,13 @@ TIMEZONE = "America/Chicago"
 # Time window to check for recent videos (in hours)
 LOOKBACK_HOURS = 48
 
-# --- Classification Time Windows Configuration ---
-# These windows are based on when videos finish processing (modified_time)
-# Format: (start_hour, start_minute, end_hour, end_minute)
+# DEBUG MODE: When True, will show metadata for already-processed videos without moving them
+DEBUG_MODE = False
 
-SATURDAY_SERVICE_WINDOW = {
-    "Traditional 5:30 PM": {
-        "start": (18, 15),  # 6:15 PM
-        "end": (21, 0),  # 9:00 PM
-        "service_date": 0,  # Same day (Saturday)
-    }
-}
-
-SUNDAY_SERVICE_WINDOWS = {
-    "9:30 AM": {
-        "start": (10, 15),  # 10:15 AM
-        "end": (11, 0),  # 11:00 AM
-        "service_date": 0,  # Same day (Sunday)
-    },
-    "11:00 AM": {
-        "start": (11, 45),  # 11:45 AM
-        "end": (13, 30),  # 1:30 PM
-        "service_date": 0,  # Same day (Sunday)
-    },
-}
+# --- Service Time Options ---
+# For Sunday services, user will be prompted to select the correct time
+SUNDAY_SERVICE_TIMES = ["9:30 AM", "11:00 AM"]
+SATURDAY_SERVICE_TIME = "5:30 PM"
 
 # The Root Class time windows
 ROOT_CLASS_WINDOWS = {
@@ -151,12 +135,20 @@ def get_recent_videos(client, lookback_hours):
                 "per_page": 100,
                 "sort": "modified_time",
                 "direction": "desc",
-                "fields": "uri,name,created_time,modified_time,release_time,duration,parent_folder,is_playable,live",
+                "fields": "uri,name,created_time,modified_time,release_time,duration,parent_folder,is_playable,live.status,live.streaming_start_time,live.time,live.scheduled_start_time,live.ended_time,live.archived_time",
             },
         )
         response.raise_for_status()
 
         videos = response.json().get("data", [])
+
+        # DEBUG: Show what fields are being returned for the first video
+        if videos:
+            print("\n" + "=" * 60)
+            print("DEBUG: Sample of fields returned by API (first video)")
+            print("=" * 60)
+            print(f"Available fields: {list(videos[0].keys())}")
+            print("=" * 60 + "\n")
 
         for video in videos:
             modified_time_str = video.get("modified_time")
@@ -179,15 +171,28 @@ def get_recent_videos(client, lookback_hours):
     return all_recent_videos
 
 
-def process_video(client, video_data):
+def process_video(client, video_data, debug_only=False):
     """
     Determines the correct title and category, then renames and moves the video if necessary.
     Uses time-window based classification on modified_time for accuracy.
     Returns a dictionary with the results of the operations.
+
+    Args:
+        client: Vimeo client instance
+        video_data: Video metadata dict
+        debug_only: If True, only show debug info without renaming/moving
     """
     stats = {"title_updated": False, "moved": False}
     current_title = video_data.get("name", "")
     local_tz = pytz.timezone(TIMEZONE)
+
+    # --- DEBUG: Print all video metadata ---
+    live_data = print_video_debug_info(video_data, local_tz, client)
+
+    # If debug_only mode, skip all processing after showing metadata
+    if debug_only:
+        print("  - DEBUG MODE: Skipping rename/move operations")
+        return stats
 
     # --- 1. Get Best Timestamp for Classification ---
     reference_time, time_source = get_best_timestamp(video_data, local_tz)
@@ -433,22 +438,40 @@ def main():
 
             # Rule 2: Skip if the video is in an excluded folder.
             if parent_folder_id and parent_folder_id in EXCLUDED_FOLDER_IDS:
-                print(
-                    f"  - Skipping: Video is in an excluded folder ('{parent_folder.get('name')}')."
-                )
-                continue
+                if DEBUG_MODE:
+                    print(
+                        f"  - DEBUG MODE: Checking excluded folder video '{parent_folder.get('name')}' (will not process)."
+                    )
+                    # Show metadata for excluded videos in debug mode
+                    live_data = print_video_debug_info(video, pytz.timezone(TIMEZONE), client)
+                    continue
+                else:
+                    print(
+                        f"  - Skipping: Video is in an excluded folder ('{parent_folder.get('name')}')."
+                    )
+                    continue
 
             # Rule 3: Only process videos in the Team Library (root).
             if parent_folder is not None:
                 if parent_folder_id in DESTINATION_FOLDERS.values():
-                    print(
-                        f"  - Skipping: Video is already in a destination folder ('{parent_folder.get('name')}')."
-                    )
+                    if DEBUG_MODE:
+                        print(
+                            f"  - DEBUG MODE: Checking already-processed video in '{parent_folder.get('name')}' (will not move/rename)."
+                        )
+                        # Process for debug but don't actually move/rename
+                        processed_count += 1
+                        stats = process_video(client, video, debug_only=True)
+                        continue
+                    else:
+                        print(
+                            f"  - Skipping: Video is already in a destination folder ('{parent_folder.get('name')}')."
+                        )
+                        continue
                 else:
                     print(
                         f"  - Skipping: Video is not in the Team Library root (it's in '{parent_folder.get('name')}')."
                     )
-                continue
+                    continue
 
             # If the video passes all checks, process it.
             print("  - Video is valid for processing.")
